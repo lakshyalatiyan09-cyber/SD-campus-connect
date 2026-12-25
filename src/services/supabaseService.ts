@@ -1,3 +1,5 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Platform } from 'react-native';
 import { supabase } from '../supabaseClient';
 import {
   CampusNotice,
@@ -50,7 +52,6 @@ export interface AuditLogRecord {
 }
 
 const STORAGE_KEYS = {
-  registrations: 'sd_campus_registrations_v1',
   posts: 'sd_campus_posts_v1',
   notices: 'sd_campus_notices_v1',
   resources: 'sd_campus_resources_v1',
@@ -58,29 +59,115 @@ const STORAGE_KEYS = {
   messages: 'sd_campus_messages_v1',
 };
 
-const canUseStorage = () => typeof localStorage !== 'undefined';
+const memoryCache = new Map<string, string>();
 
-const readLocalList = <T>(key: string): T[] => {
-  if (!canUseStorage()) return [];
+const hasSupabase = () => Boolean(supabase);
+
+const readStorageRaw = async (key: string): Promise<string | null> => {
+  if (Platform.OS === 'web') {
+    if (typeof localStorage !== 'undefined') {
+      try {
+        return localStorage.getItem(key);
+      } catch {
+        return memoryCache.get(key) ?? null;
+      }
+    }
+    return memoryCache.get(key) ?? null;
+  }
   try {
-    const raw = localStorage.getItem(key);
-    const parsed = raw ? JSON.parse(raw) : [];
+    return await AsyncStorage.getItem(key);
+  } catch {
+    return memoryCache.get(key) ?? null;
+  }
+};
+
+const writeStorageRaw = async (key: string, value: string): Promise<void> => {
+  memoryCache.set(key, value);
+  if (Platform.OS === 'web') {
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem(key, value);
+      } catch {
+        // ignore quota errors
+      }
+    }
+    return;
+  }
+  try {
+    await AsyncStorage.setItem(key, value);
+  } catch {
+    // ignore storage errors
+  }
+};
+
+const readLocalList = async <T>(key: string): Promise<T[]> => {
+  const raw = await readStorageRaw(key);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
   }
 };
 
-const writeLocalList = <T>(key: string, rows: T[]): void => {
-  if (!canUseStorage()) return;
-  try {
-    localStorage.setItem(key, JSON.stringify(rows));
-  } catch {
-    // ignore storage quota errors
-  }
+const writeLocalList = async <T>(key: string, rows: T[]): Promise<void> => {
+  await writeStorageRaw(key, JSON.stringify(rows));
 };
 
-const hasSupabase = () => Boolean(supabase);
+export async function getActiveAuthSession() {
+  if (!hasSupabase()) return null;
+  const { data, error } = await (supabase as any).auth.getSession();
+  if (error) return null;
+  return data?.session ?? null;
+}
+
+export async function signUpWithEmailPassword(email: string, password: string) {
+  if (!hasSupabase()) return { data: null, error: 'Supabase not configured.' };
+  const { data, error } = await (supabase as any).auth.signUp({
+    email: email.trim().toLowerCase(),
+    password,
+  });
+  return { data, error: error?.message || null };
+}
+
+export async function signInWithEmailPassword(email: string, password: string) {
+  if (!hasSupabase()) return { data: null, error: 'Supabase not configured.' };
+  const { data, error } = await (supabase as any).auth.signInWithPassword({
+    email: email.trim().toLowerCase(),
+    password,
+  });
+  return { data, error: error?.message || null };
+}
+
+export async function signOutCampusUser(): Promise<void> {
+  if (!hasSupabase()) return;
+  try {
+    await (supabase as any).auth.signOut();
+  } catch {
+    // ignore
+  }
+}
+
+export async function isCurrentUserAdmin(userId?: string): Promise<boolean> {
+  if (!hasSupabase()) return false;
+  try {
+    const session = await getActiveAuthSession();
+    const uid = userId ?? session?.user?.id;
+    if (!uid) return false;
+
+    const { data, error } = await (supabase as any)
+      .from('admin_users')
+      .select('user_id')
+      .eq('user_id', uid)
+      .maybeSingle();
+
+    if (error) return false;
+    return Boolean(data);
+  } catch {
+    return false;
+  }
+}
 
 export const mapRowToCampusUser = (row: any): CampusUser => ({
   id: String(row.id),
@@ -110,22 +197,24 @@ export const mapRowToCampusUser = (row: any): CampusUser => ({
 });
 
 export async function fetchRegistrations(limit = 100): Promise<ServiceResult<CampusUser[]>> {
-  const localRows = readLocalList<any>(STORAGE_KEYS.registrations);
-  if (!hasSupabase()) return { data: localRows.map(mapRowToCampusUser), error: null, synced: false };
+  const session = await getActiveAuthSession();
+  if (!session) {
+    return { data: [], error: null, synced: false };
+  }
+  if (!hasSupabase()) return { data: [], error: null, synced: false };
 
   try {
     const { data, error } = await (supabase as any)
       .from('registrations')
-      .select('*')
+      .select('id, role, full_name, roll_no, status, course, year, mobile, email, created_at')
       .order('created_at', { ascending: false })
       .limit(limit);
 
-    if (error) return { data: localRows.map(mapRowToCampusUser), error: error.message, synced: false };
+    if (error) return { data: [], error: error.message, synced: false };
     const rows = data || [];
-    if (rows.length > 0) writeLocalList(STORAGE_KEYS.registrations, rows);
     return { data: rows.map(mapRowToCampusUser), error: null, synced: true };
   } catch (e: any) {
-    return { data: localRows.map(mapRowToCampusUser), error: e?.message || 'Offline cache used', synced: false };
+    return { data: [], error: e?.message || 'Failed to load registrations', synced: false };
   }
 }
 
@@ -133,53 +222,45 @@ export async function findRegistrationByRollOrMobile(
   rollNo?: string,
   mobile?: string
 ): Promise<ServiceResult<any>> {
+  const session = await getActiveAuthSession();
+  if (!session) {
+    return { data: null, error: 'Please sign in first.' };
+  }
+
   const cleanRoll = rollNo?.trim().toUpperCase();
   const cleanMobile = mobile?.trim();
   if (!cleanRoll && !cleanMobile) {
     return { data: null, error: 'Roll number or mobile number is required.' };
   }
-
-  const localRows = readLocalList<any>(STORAGE_KEYS.registrations);
-  const localMatch = localRows.find((r) =>
-    cleanRoll
-      ? String(r.roll_no || '').toUpperCase() === cleanRoll
-      : String(r.mobile || '') === cleanMobile
-  );
-
   if (!hasSupabase()) {
-    return localMatch ? { data: localMatch, error: null } : { data: null, error: 'No registration found.' };
+    return { data: null, error: 'No registration found.' };
   }
 
   try {
-    let query = (supabase as any).from('registrations').select('*');
+    let query = (supabase as any)
+      .from('registrations')
+      .select('id, role, full_name, roll_no, status, course, year, mobile, email, created_at');
     query = cleanRoll ? query.eq('roll_no', cleanRoll) : query.eq('mobile', cleanMobile);
     const { data, error } = await query.limit(1).maybeSingle();
     if (error || !data) {
-      return localMatch ? { data: localMatch, error: null } : { data: null, error: 'No registration found.' };
+      return { data: null, error: 'No registration found.' };
     }
     return { data, error: null };
   } catch {
-    return localMatch ? { data: localMatch, error: null } : { data: null, error: 'No registration found.' };
+    return { data: null, error: 'No registration found.' };
   }
 }
 
 export async function lookupRollNoByMobile(
   mobile: string
 ): Promise<ServiceResult<RegistrationLookupResult>> {
-  const cleanMobile = mobile.trim();
-  const localRows = readLocalList<any>(STORAGE_KEYS.registrations);
-  const localMatch = localRows.find((r) => String(r.mobile || '') === cleanMobile);
-
-  const toLookup = (row: any): RegistrationLookupResult => ({
-    fullName: row.full_name,
-    role: (row.role as UserRole) || 'Student',
-    rollNo: row.roll_no,
-    course: row.course,
-  });
-
-  if (!hasSupabase()) {
-    return localMatch ? { data: toLookup(localMatch), error: null } : { data: null, error: 'Not found.' };
+  const session = await getActiveAuthSession();
+  if (!session) {
+    return { data: null, error: 'Please sign in first.' };
   }
+
+  const cleanMobile = mobile.trim();
+  if (!hasSupabase()) return { data: null, error: 'Not found.' };
 
   try {
     const { data, error } = await (supabase as any)
@@ -189,12 +270,18 @@ export async function lookupRollNoByMobile(
       .limit(1)
       .maybeSingle();
 
-    if (error || !data) {
-      return localMatch ? { data: toLookup(localMatch), error: null } : { data: null, error: 'Not found.' };
-    }
-    return { data: toLookup(data), error: null };
+    if (error || !data) return { data: null, error: 'Not found.' };
+    return {
+      data: {
+        fullName: data.full_name,
+        role: (data.role as UserRole) || 'Student',
+        rollNo: data.roll_no,
+        course: data.course,
+      },
+      error: null,
+    };
   } catch {
-    return localMatch ? { data: toLookup(localMatch), error: null } : { data: null, error: 'Not found.' };
+    return { data: null, error: 'Not found.' };
   }
 }
 
@@ -202,13 +289,11 @@ export async function checkDuplicateRegistration(
   rollNo: string,
   mobile: string
 ): Promise<'roll' | 'mobile' | null> {
+  const session = await getActiveAuthSession();
+  if (!session || !hasSupabase()) return null;
+
   const cleanRoll = rollNo.trim().toUpperCase();
   const cleanMobile = mobile.trim();
-  const localRows = readLocalList<any>(STORAGE_KEYS.registrations);
-
-  if (localRows.some((r) => String(r.roll_no || '').toUpperCase() === cleanRoll)) return 'roll';
-  if (localRows.some((r) => String(r.mobile || '') === cleanMobile)) return 'mobile';
-  if (!hasSupabase()) return null;
 
   try {
     const { data: existingRoll } = await (supabase as any)
@@ -242,44 +327,40 @@ export async function createRegistration(payload: {
   email: string;
   status: VerificationStatus;
 }): Promise<ServiceResult<any>> {
+  const session = await getActiveAuthSession();
+  if (!session) {
+    return { data: null, error: 'Sign up / sign in with email and password first.', synced: false };
+  }
+  if (!hasSupabase()) {
+    return { data: null, error: 'Supabase not configured.', synced: false };
+  }
+
+  const safeRole: UserRole = payload.role === 'Faculty' ? 'Faculty' : 'Student';
   const cloudPayload = {
-    role: payload.role,
+    auth_user_id: session.user.id,
+    role: safeRole,
     full_name: payload.fullName.trim(),
     roll_no: payload.rollNo.trim().toUpperCase(),
     course: payload.course.trim(),
     year: payload.year.trim(),
     mobile: payload.mobile.trim(),
-    email: payload.email.trim().toLowerCase(),
-    status: payload.status,
+    email: session.user.email || payload.email.trim().toLowerCase(),
+    status: 'Pending' as VerificationStatus,
   };
-
-  const localRow = {
-    ...cloudPayload,
-    id: `local_${Date.now()}`,
-    created_at: new Date().toISOString(),
-  };
-
-  const saveLocal = (errMsg: string | null = null) => {
-    const current = readLocalList<any>(STORAGE_KEYS.registrations);
-    writeLocalList(STORAGE_KEYS.registrations, [localRow, ...current]);
-    return { data: localRow, error: errMsg, synced: false };
-  };
-
-  if (!hasSupabase()) return saveLocal(null);
 
   try {
     const { data, error } = await (supabase as any)
       .from('registrations')
       .insert([cloudPayload])
-      .select()
+      .select('id, role, full_name, roll_no, status, course, year, mobile, email, created_at')
       .single();
 
-    if (error || !data) return saveLocal(error?.message || 'Saved locally');
-    const current = readLocalList<any>(STORAGE_KEYS.registrations);
-    writeLocalList(STORAGE_KEYS.registrations, [data, ...current]);
+    if (error || !data) {
+      return { data: null, error: error?.message || 'Registration failed', synced: false };
+    }
     return { data, error: null, synced: true };
   } catch (e: any) {
-    return saveLocal(e?.message || 'Saved locally');
+    return { data: null, error: e?.message || 'Registration failed', synced: false };
   }
 }
 
@@ -287,33 +368,28 @@ export async function updateRegistrationStatus(
   userId: string,
   status: 'Verified' | 'Pending' | 'Blocked'
 ): Promise<ServiceResult<boolean>> {
-  const current = readLocalList<any>(STORAGE_KEYS.registrations);
-  writeLocalList(
-    STORAGE_KEYS.registrations,
-    current.map((r) => (String(r.id) === String(userId) ? { ...r, status } : r))
-  );
+  const isAdmin = await isCurrentUserAdmin();
+  if (!isAdmin) return { data: false, error: 'Admin permission required.', synced: false };
+  if (!hasSupabase()) return { data: false, error: 'Supabase not configured.', synced: false };
 
-  if (!hasSupabase()) return { data: true, error: null, synced: false };
   try {
     const { error } = await (supabase as any).from('registrations').update({ status }).eq('id', userId);
-    return { data: true, error: error?.message || null, synced: !error };
+    return { data: !error, error: error?.message || null, synced: !error };
   } catch (e: any) {
-    return { data: true, error: e?.message || 'Cloud update failed', synced: false };
+    return { data: false, error: e?.message || 'Cloud update failed', synced: false };
   }
 }
 
 export async function deleteRegistrationFromCloud(userId: string): Promise<ServiceResult<boolean>> {
-  const current = readLocalList<any>(STORAGE_KEYS.registrations);
-  writeLocalList(
-    STORAGE_KEYS.registrations,
-    current.filter((r) => String(r.id) !== String(userId))
-  );
-  if (!hasSupabase()) return { data: true, error: null, synced: false };
+  const isAdmin = await isCurrentUserAdmin();
+  if (!isAdmin) return { data: false, error: 'Admin permission required.', synced: false };
+  if (!hasSupabase()) return { data: false, error: 'Supabase not configured.', synced: false };
+
   try {
     const { error } = await (supabase as any).from('registrations').delete().eq('id', userId);
-    return { data: true, error: error?.message || null, synced: !error };
+    return { data: !error, error: error?.message || null, synced: !error };
   } catch (e: any) {
-    return { data: true, error: e?.message || 'Cloud delete failed', synced: false };
+    return { data: false, error: e?.message || 'Cloud delete failed', synced: false };
   }
 }
 
@@ -323,9 +399,9 @@ export async function fetchCloudModules(limit = 50): Promise<{
   resources: StudyResourceRecord[] | null;
   error: string | null;
 }> {
-  const localPosts = readLocalList<FeedPost>(STORAGE_KEYS.posts);
-  const localNotices = readLocalList<CampusNotice>(STORAGE_KEYS.notices);
-  const localResources = readLocalList<StudyResourceRecord>(STORAGE_KEYS.resources);
+  const localPosts = await readLocalList<FeedPost>(STORAGE_KEYS.posts);
+  const localNotices = await readLocalList<CampusNotice>(STORAGE_KEYS.notices);
+  const localResources = await readLocalList<StudyResourceRecord>(STORAGE_KEYS.resources);
 
   const fallback = {
     posts: localPosts.length > 0 ? localPosts : null,
@@ -402,14 +478,17 @@ export async function fetchCloudModules(limit = 50): Promise<{
 }
 
 export async function insertPost(post: FeedPost): Promise<ServiceResult<boolean>> {
-  const current = readLocalList<FeedPost>(STORAGE_KEYS.posts);
-  writeLocalList(STORAGE_KEYS.posts, [post, ...current]);
+  const session = await getActiveAuthSession();
+  if (!session) return { data: false, error: 'Please sign in to post.', synced: false };
+
+  const current = await readLocalList<FeedPost>(STORAGE_KEYS.posts);
+  await writeLocalList(STORAGE_KEYS.posts, [post, ...current]);
   if (!hasSupabase()) return { data: true, error: null, synced: false };
   try {
     const { error } = await (supabase as any).from('posts').insert([
       {
         id: post.id,
-        author_id: post.authorId,
+        author_id: session.user.id,
         author_name: post.authorName,
         author_role: post.authorRole,
         department_or_course: post.departmentOrCourse,
@@ -428,8 +507,8 @@ export async function insertPost(post: FeedPost): Promise<ServiceResult<boolean>
 }
 
 export async function updatePostInCloud(postId: string, content: string, tag: string): Promise<ServiceResult<boolean>> {
-  const current = readLocalList<FeedPost>(STORAGE_KEYS.posts);
-  writeLocalList(
+  const current = await readLocalList<FeedPost>(STORAGE_KEYS.posts);
+  await writeLocalList(
     STORAGE_KEYS.posts,
     current.map((p) => (String(p.id) === String(postId) ? { ...p, content, tag: tag as any } : p))
   );
@@ -443,8 +522,8 @@ export async function updatePostInCloud(postId: string, content: string, tag: st
 }
 
 export async function updatePostComments(postId: string, comments: CommentItem[]): Promise<void> {
-  const current = readLocalList<FeedPost>(STORAGE_KEYS.posts);
-  writeLocalList(
+  const current = await readLocalList<FeedPost>(STORAGE_KEYS.posts);
+  await writeLocalList(
     STORAGE_KEYS.posts,
     current.map((p) => (String(p.id) === String(postId) ? { ...p, comments } : p))
   );
@@ -457,8 +536,8 @@ export async function updatePostComments(postId: string, comments: CommentItem[]
 }
 
 export async function flagPostInCloud(postId: string, reason: string): Promise<void> {
-  const current = readLocalList<FeedPost>(STORAGE_KEYS.posts);
-  writeLocalList(
+  const current = await readLocalList<FeedPost>(STORAGE_KEYS.posts);
+  await writeLocalList(
     STORAGE_KEYS.posts,
     current.map((p) =>
       String(p.id) === String(postId) ? { ...p, reported: true, reportReason: reason } : p
@@ -473,8 +552,8 @@ export async function flagPostInCloud(postId: string, reason: string): Promise<v
 }
 
 export async function deletePostFromCloud(postId: string): Promise<ServiceResult<boolean>> {
-  const current = readLocalList<FeedPost>(STORAGE_KEYS.posts);
-  writeLocalList(
+  const current = await readLocalList<FeedPost>(STORAGE_KEYS.posts);
+  await writeLocalList(
     STORAGE_KEYS.posts,
     current.filter((p) => String(p.id) !== String(postId))
   );
@@ -488,8 +567,11 @@ export async function deletePostFromCloud(postId: string): Promise<ServiceResult
 }
 
 export async function insertNotice(notice: CampusNotice): Promise<ServiceResult<boolean>> {
-  const current = readLocalList<CampusNotice>(STORAGE_KEYS.notices);
-  writeLocalList(STORAGE_KEYS.notices, [notice, ...current]);
+  const isAdmin = await isCurrentUserAdmin();
+  if (!isAdmin) return { data: false, error: 'Admin permission required.', synced: false };
+
+  const current = await readLocalList<CampusNotice>(STORAGE_KEYS.notices);
+  await writeLocalList(STORAGE_KEYS.notices, [notice, ...current]);
   if (!hasSupabase()) return { data: true, error: null, synced: false };
   try {
     const { error } = await (supabase as any).from('notices').insert([
@@ -513,8 +595,11 @@ export async function updateNoticeInCloud(
   noticeId: string,
   payload: { title: string; category: NoticeCategory; targetDepartment: string; body: string }
 ): Promise<ServiceResult<boolean>> {
-  const current = readLocalList<CampusNotice>(STORAGE_KEYS.notices);
-  writeLocalList(
+  const isAdmin = await isCurrentUserAdmin();
+  if (!isAdmin) return { data: false, error: 'Admin permission required.', synced: false };
+
+  const current = await readLocalList<CampusNotice>(STORAGE_KEYS.notices);
+  await writeLocalList(
     STORAGE_KEYS.notices,
     current.map((n) => (String(n.id) === String(noticeId) ? { ...n, ...payload } : n))
   );
@@ -536,8 +621,11 @@ export async function updateNoticeInCloud(
 }
 
 export async function deleteNoticeFromCloud(noticeId: string): Promise<ServiceResult<boolean>> {
-  const current = readLocalList<CampusNotice>(STORAGE_KEYS.notices);
-  writeLocalList(
+  const isAdmin = await isCurrentUserAdmin();
+  if (!isAdmin) return { data: false, error: 'Admin permission required.', synced: false };
+
+  const current = await readLocalList<CampusNotice>(STORAGE_KEYS.notices);
+  await writeLocalList(
     STORAGE_KEYS.notices,
     current.filter((n) => String(n.id) !== String(noticeId))
   );
@@ -551,6 +639,9 @@ export async function deleteNoticeFromCloud(noticeId: string): Promise<ServiceRe
 }
 
 export async function insertResource(resource: StudyResourceRecord): Promise<ServiceResult<boolean>> {
+  const session = await getActiveAuthSession();
+  if (!session) return { data: false, error: 'Please sign in to upload.', synced: false };
+
   const finalUrl = resource.file_url || resource.fileUrl || resource.resourceUrl || '';
   const recordToSave: StudyResourceRecord = {
     ...resource,
@@ -559,8 +650,8 @@ export async function insertResource(resource: StudyResourceRecord): Promise<Ser
     file_url: finalUrl,
   };
 
-  const current = readLocalList<StudyResourceRecord>(STORAGE_KEYS.resources);
-  writeLocalList(STORAGE_KEYS.resources, [recordToSave, ...current]);
+  const current = await readLocalList<StudyResourceRecord>(STORAGE_KEYS.resources);
+  await writeLocalList(STORAGE_KEYS.resources, [recordToSave, ...current]);
   if (!hasSupabase()) return { data: true, error: null, synced: false };
   try {
     const { error } = await (supabase as any).from('resources').insert([
@@ -597,8 +688,8 @@ export async function deleteResourceStorageObject(fileUrl?: string): Promise<voi
 }
 
 export async function deleteResourceFromCloud(id: string, fileUrl?: string): Promise<ServiceResult<boolean>> {
-  const current = readLocalList<StudyResourceRecord>(STORAGE_KEYS.resources);
-  writeLocalList(
+  const current = await readLocalList<StudyResourceRecord>(STORAGE_KEYS.resources);
+  await writeLocalList(
     STORAGE_KEYS.resources,
     current.filter((item) => String(item.id) !== String(id))
   );
@@ -613,7 +704,7 @@ export async function deleteResourceFromCloud(id: string, fileUrl?: string): Pro
 }
 
 export async function fetchEventsFromCloud(limit = 50): Promise<EventRecord[] | null> {
-  const local = readLocalList<EventRecord>(STORAGE_KEYS.events);
+  const local = await readLocalList<EventRecord>(STORAGE_KEYS.events);
   if (!hasSupabase()) return local.length > 0 ? local : null;
   try {
     const { data, error } = await (supabase as any).from('events').select('*').limit(limit);
@@ -627,7 +718,7 @@ export async function fetchEventsFromCloud(limit = 50): Promise<EventRecord[] | 
       description: ev.description || '',
       rsvpUsers: Array.isArray(ev.rsvp_users) ? ev.rsvp_users : [],
     }));
-    writeLocalList(STORAGE_KEYS.events, mapped);
+    await writeLocalList(STORAGE_KEYS.events, mapped);
     return mapped;
   } catch {
     return local.length > 0 ? local : null;
@@ -635,8 +726,11 @@ export async function fetchEventsFromCloud(limit = 50): Promise<EventRecord[] | 
 }
 
 export async function insertEventToCloud(ev: EventRecord): Promise<ServiceResult<boolean>> {
-  const current = readLocalList<EventRecord>(STORAGE_KEYS.events);
-  writeLocalList(STORAGE_KEYS.events, [ev, ...current]);
+  const isAdmin = await isCurrentUserAdmin();
+  if (!isAdmin) return { data: false, error: 'Admin permission required.', synced: false };
+
+  const current = await readLocalList<EventRecord>(STORAGE_KEYS.events);
+  await writeLocalList(STORAGE_KEYS.events, [ev, ...current]);
   if (!hasSupabase()) return { data: true, error: null, synced: false };
   try {
     const { error } = await (supabase as any).from('events').insert([
@@ -660,8 +754,11 @@ export async function updateEventInCloud(
   eventId: string,
   payload: { clubName: string; title: string; date: string; venue: string; description: string }
 ): Promise<ServiceResult<boolean>> {
-  const current = readLocalList<EventRecord>(STORAGE_KEYS.events);
-  writeLocalList(
+  const isAdmin = await isCurrentUserAdmin();
+  if (!isAdmin) return { data: false, error: 'Admin permission required.', synced: false };
+
+  const current = await readLocalList<EventRecord>(STORAGE_KEYS.events);
+  await writeLocalList(
     STORAGE_KEYS.events,
     current.map((ev) => (String(ev.id) === String(eventId) ? { ...ev, ...payload } : ev))
   );
@@ -684,8 +781,8 @@ export async function updateEventInCloud(
 }
 
 export async function updateEventRsvpInCloud(eventId: string, rsvpUsers: string[]): Promise<void> {
-  const current = readLocalList<EventRecord>(STORAGE_KEYS.events);
-  writeLocalList(
+  const current = await readLocalList<EventRecord>(STORAGE_KEYS.events);
+  await writeLocalList(
     STORAGE_KEYS.events,
     current.map((ev) => (String(ev.id) === String(eventId) ? { ...ev, rsvpUsers } : ev))
   );
@@ -698,8 +795,11 @@ export async function updateEventRsvpInCloud(eventId: string, rsvpUsers: string[
 }
 
 export async function deleteEventFromCloud(eventId: string): Promise<ServiceResult<boolean>> {
-  const current = readLocalList<EventRecord>(STORAGE_KEYS.events);
-  writeLocalList(
+  const isAdmin = await isCurrentUserAdmin();
+  if (!isAdmin) return { data: false, error: 'Admin permission required.', synced: false };
+
+  const current = await readLocalList<EventRecord>(STORAGE_KEYS.events);
+  await writeLocalList(
     STORAGE_KEYS.events,
     current.filter((ev) => String(ev.id) !== String(eventId))
   );
@@ -713,7 +813,7 @@ export async function deleteEventFromCloud(eventId: string): Promise<ServiceResu
 }
 
 export async function fetchMessagesFromCloud(limit = 100): Promise<GroupMessageRecord[] | null> {
-  const local = readLocalList<GroupMessageRecord>(STORAGE_KEYS.messages);
+  const local = await readLocalList<GroupMessageRecord>(STORAGE_KEYS.messages);
   if (!hasSupabase()) return local.length > 0 ? local : null;
   try {
     const { data, error } = await (supabase as any).from('group_messages').select('*').limit(limit);
@@ -726,7 +826,7 @@ export async function fetchMessagesFromCloud(limit = 100): Promise<GroupMessageR
       text: m.text || '',
       sentAt: m.sent_at || 'Just now',
     }));
-    writeLocalList(STORAGE_KEYS.messages, mapped);
+    await writeLocalList(STORAGE_KEYS.messages, mapped);
     return mapped;
   } catch {
     return local.length > 0 ? local : null;
@@ -734,8 +834,11 @@ export async function fetchMessagesFromCloud(limit = 100): Promise<GroupMessageR
 }
 
 export async function insertMessageToCloud(msg: GroupMessageRecord): Promise<ServiceResult<boolean>> {
-  const current = readLocalList<GroupMessageRecord>(STORAGE_KEYS.messages);
-  writeLocalList(STORAGE_KEYS.messages, [...current, msg]);
+  const session = await getActiveAuthSession();
+  if (!session) return { data: false, error: 'Please sign in to send messages.', synced: false };
+
+  const current = await readLocalList<GroupMessageRecord>(STORAGE_KEYS.messages);
+  await writeLocalList(STORAGE_KEYS.messages, [...current, msg]);
   if (!hasSupabase()) return { data: true, error: null, synced: false };
   try {
     const { error } = await (supabase as any).from('group_messages').insert([
@@ -755,8 +858,8 @@ export async function insertMessageToCloud(msg: GroupMessageRecord): Promise<Ser
 }
 
 export async function deleteMessageFromCloud(messageId: string): Promise<ServiceResult<boolean>> {
-  const current = readLocalList<GroupMessageRecord>(STORAGE_KEYS.messages);
-  writeLocalList(
+  const current = await readLocalList<GroupMessageRecord>(STORAGE_KEYS.messages);
+  await writeLocalList(
     STORAGE_KEYS.messages,
     current.filter((m) => String(m.id) !== String(messageId))
   );
@@ -770,7 +873,8 @@ export async function deleteMessageFromCloud(messageId: string): Promise<Service
 }
 
 export async function insertAuditLog(actor: string, action: string, target: string): Promise<void> {
-  if (!hasSupabase()) return;
+  const isAdmin = await isCurrentUserAdmin();
+  if (!isAdmin || !hasSupabase()) return;
   try {
     await (supabase as any).from('admin_audit_logs').insert([
       {
@@ -787,7 +891,8 @@ export async function insertAuditLog(actor: string, action: string, target: stri
 }
 
 export async function fetchAuditLogs(limit = 30): Promise<AuditLogRecord[]> {
-  if (!hasSupabase()) return [];
+  const isAdmin = await isCurrentUserAdmin();
+  if (!isAdmin || !hasSupabase()) return [];
   try {
     const { data, error } = await (supabase as any)
       .from('admin_audit_logs')
