@@ -64,7 +64,7 @@ import {
   VerificationStatus,
 } from '../types/campus';
 
-interface CampusEventItem extends EventRecord {}
+interface CampusEventItem extends EventRecord { }
 interface GroupMessage extends GroupMessageRecord {
   channel: ChannelName;
 }
@@ -115,13 +115,16 @@ export default function HomeScreen() {
   const [currentUser, setCurrentUser] = useState<CampusUser | null>(() => loadSessionUser());
   const [authMode, setAuthMode] = useState<'register' | 'login'>('register');
 
+  const isWideAdmin = width >= 900;
+  const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
+
   // Sync status banner
   const [syncBanner, setSyncBanner] = useState<string>('');
   const [confirmState, setConfirmState] = useState<ConfirmState>({
     visible: false,
     title: '',
     message: '',
-    onConfirm: async () => {},
+    onConfirm: async () => { },
   });
 
   // Forgot Roll No. Lookup
@@ -897,11 +900,24 @@ export default function HomeScreen() {
   const confirmDeleteUser = (userId: string) => {
     const target = usersDirectory.find((u) => u.id === userId);
     if (!target) return;
-    askConfirm('Remove Member', `Permanently remove ${target.fullName} (${target.collegeIdOrRollNo})?`, async () => {
-      setUsersDirectory((prev) => prev.filter((u) => u.id !== userId));
-      await deleteRegistrationFromCloud(userId);
-      await recordAdminAction('DELETE_USER', `${target.fullName} (${target.collegeIdOrRollNo})`);
-    });
+
+    askConfirm(
+      'Remove Member',
+      `Permanently remove ${target.fullName} (${target.collegeIdOrRollNo})?`,
+      async () => {
+        try {
+          await deleteRegistrationFromCloud(userId);
+          setUsersDirectory((prev) => prev.filter((u) => u.id !== userId));
+          await recordAdminAction(
+            'DELETE_USER',
+            `${target.fullName} (${target.collegeIdOrRollNo})`
+          );
+        } catch (err) {
+          console.error('Failed to delete member:', err);
+          setAdminError('Could not remove member from database. Check Supabase DELETE policy.');
+        }
+      }
+    );
   };
 
   const unreadCount = alerts.filter((a) => !a.read).length;
@@ -1713,87 +1729,6 @@ export default function HomeScreen() {
               {permMessage ? <Text style={styles.errorText}>{permMessage}</Text> : null}
             </View>
           )}
-
-          {activeTab === 'admin' && currentUser.role === 'Admin' && (
-            <>
-              {!isAdminUnlocked ? (
-                <View style={styles.card}>
-                  <Text style={styles.cardTitle}>Admin Console Lock</Text>
-                  <TextInput
-                    style={styles.inputBox}
-                    placeholder="Enter admin passcode"
-                    secureTextEntry
-                    value={adminPinInput}
-                    onChangeText={setAdminPinInput}
-                  />
-                  {adminError ? <Text style={styles.errorText}>{adminError}</Text> : null}
-                  <TouchableOpacity style={styles.primaryBtn} onPress={handleUnlockAdmin}>
-                    <Text style={styles.primaryBtnText}>Unlock Admin</Text>
-                  </TouchableOpacity>
-                </View>
-              ) : (
-                <>
-                  <View style={styles.card}>
-                    <Text style={styles.cardTitle}>Registered Members ({usersDirectory.length})</Text>
-                    <TextInput
-                      style={styles.inputBox}
-                      placeholder="Search by name, roll no, mobile, email, course..."
-                      value={adminSearch}
-                      onChangeText={setAdminSearch}
-                    />
-                    {filteredUsers.map((u) => (
-                      <View key={u.id} style={styles.commentBox}>
-                        <Text style={styles.commentAuthor}>
-                          {u.fullName} • {u.collegeIdOrRollNo} ({u.role})
-                        </Text>
-                        <Text style={styles.metaText}>
-                          {u.departmentOrCourse} • {u.mobile} • {u.email || 'no email'} • Status: {u.verificationStatus} {u.isBlocked ? '• BLOCKED' : ''}
-                        </Text>
-                        <View style={[styles.inlineRow, { marginTop: 6 }]}>
-                          <TouchableOpacity style={styles.smallBtn} onPress={() => toggleVerifyUser(u.id)}>
-                            <Text style={styles.smallBtnText}>
-                              {u.verificationStatus === 'Verified' ? 'Set Pending' : 'Verify'}
-                            </Text>
-                          </TouchableOpacity>
-                          <TouchableOpacity style={styles.secondaryBtn} onPress={() => toggleBlockUser(u.id)}>
-                            <Text style={styles.secondaryBtnText}>{u.isBlocked ? 'Unblock' : 'Block'}</Text>
-                          </TouchableOpacity>
-                          <TouchableOpacity style={styles.dangerBtn} onPress={() => confirmDeleteUser(u.id)}>
-                            <Text style={styles.dangerBtnText}>Remove Member</Text>
-                          </TouchableOpacity>
-                        </View>
-                      </View>
-                    ))}
-                  </View>
-
-                  <View style={styles.card}>
-                    <Text style={styles.cardTitle}>Moderation Queue ({reportedPosts.length})</Text>
-                    {reportedPosts.map((p) => (
-                      <View key={p.id} style={styles.commentBox}>
-                        <Text style={styles.commentAuthor}>{p.authorName}</Text>
-                        <Text style={styles.bodyText}>{p.content}</Text>
-                        <TouchableOpacity style={[styles.dangerBtn, { marginTop: 8, alignSelf: 'flex-start' }]} onPress={() => confirmDeletePost(p.id)}>
-                          <Text style={styles.dangerBtnText}>Delete Post</Text>
-                        </TouchableOpacity>
-                      </View>
-                    ))}
-                  </View>
-
-                  <View style={styles.card}>
-                    <Text style={styles.cardTitle}>Admin Audit Logs ({auditLogs.length})</Text>
-                    {auditLogs.map((log) => (
-                      <View key={log.id} style={styles.commentBox}>
-                        <Text style={styles.commentAuthor}>
-                          {log.action} — {log.actor}
-                        </Text>
-                        <Text style={styles.metaText}>{log.target}</Text>
-                      </View>
-                    ))}
-                  </View>
-                </>
-              )}
-            </>
-          )}
         </View>
       </ScrollView>
 
@@ -2016,5 +1951,181 @@ const styles = StyleSheet.create({
     padding: 18,
     width: '100%',
     maxWidth: 420,
+  },
+});
+
+const adminDashStyles = StyleSheet.create({
+  shell: {
+    gap: 14,
+  },
+  lockCard: {
+    backgroundColor: '#ffffff',
+    borderRadius: 14,
+    padding: 18,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    gap: 10,
+  },
+  topBar: {
+    backgroundColor: '#ffffff',
+    borderRadius: 14,
+    padding: 14,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  topBarMobile: {
+    flexDirection: 'column',
+    alignItems: 'stretch',
+  },
+  pageTitle: {
+    fontSize: 18,
+    fontWeight: '700',
+    color: '#0f172a',
+  },
+  sectionTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: '#0f172a',
+  },
+  subText: {
+    fontSize: 12,
+    color: '#64748b',
+  },
+  searchInput: {
+    width: 280,
+    backgroundColor: '#f8fafc',
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    fontSize: 13,
+    color: '#0f172a',
+  },
+  mainGrid: {
+    gap: 14,
+    alignItems: 'flex-start',
+  },
+  mainGridRow: {
+    flexDirection: 'row',
+  },
+  mainGridCol: {
+    flexDirection: 'column',
+  },
+  panel: {
+    backgroundColor: '#ffffff',
+    borderRadius: 14,
+    padding: 14,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+  },
+  panelHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 10,
+  },
+  ghostBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+    backgroundColor: '#f1f5f9',
+  },
+  ghostBtnText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#1e293b',
+  },
+  tableHeader: {
+    flexDirection: 'row',
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: '#e2e8f0',
+  },
+  th: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#64748b',
+    textTransform: 'uppercase',
+  },
+  tableRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#f1f5f9',
+  },
+  cellPrimary: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#0f172a',
+  },
+  cellSecondary: {
+    fontSize: 11,
+    color: '#64748b',
+    marginTop: 1,
+  },
+  linkText: {
+    fontSize: 11,
+    color: '#2563eb',
+    marginTop: 1,
+  },
+  badge: {
+    alignSelf: 'flex-start',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  badgeSuccess: {
+    backgroundColor: '#d1fae5',
+  },
+  badgeWarn: {
+    backgroundColor: '#fef3c7',
+  },
+  badgeDanger: {
+    backgroundColor: '#fee2e2',
+  },
+  badgeText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  rowActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  quickGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+    marginTop: 10,
+  },
+  quickCard: {
+    width: '47%',
+    backgroundColor: '#f8fafc',
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    borderRadius: 12,
+    paddingVertical: 14,
+    paddingHorizontal: 10,
+    alignItems: 'center',
+    gap: 4,
+  },
+  quickIcon: {
+    fontSize: 18,
+  },
+  quickLabel: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#0f172a',
+  },
+  auditItem: {
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: '#f1f5f9',
   },
 });
